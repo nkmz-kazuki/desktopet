@@ -5,7 +5,7 @@ const path = require('node:path');
 const rootDirectory = path.resolve(__dirname, '..');
 const outputDirectory = path.join(rootDirectory, 'dist', 'ui-check');
 const defaults = {
-  petName: 'Desktopet', petForm: 'original', city: '上海', modelId: 'deepseek-flash', reasoningEffort: 'max',
+  providerId: 'deepseek', providerLabel: 'DeepSeek', petName: 'Desktopet', petForm: 'original', city: '上海', modelId: 'deepseek-flash', reasoningEffort: 'max',
   proactiveEnabled: false, voiceEnabled: false, alwaysOnTop: false, launchAtLogin: false,
   scale: 0.78, apiKeySet: false,
   petOpacity: 100, chatOpacity: 80, messageOpacity: 88,
@@ -13,10 +13,23 @@ const defaults = {
   conversationDirectory: 'D:\\Desktopet\\对话积累',
 };
 
+function opaquePetPoint() {
+  const rect = document.querySelector('#petVisual').getBoundingClientRect();
+  for (let y = Math.max(2, Math.ceil(rect.top)); y < Math.min(innerHeight - 2, rect.bottom); y += 3) {
+    for (let x = Math.max(2, Math.ceil(rect.left)); x < Math.min(innerWidth - 2, rect.right); x += 3) {
+      if (isOpaquePixel(x, y) && document.elementFromPoint(x, y)?.closest('#petVisual')) return { x, y };
+    }
+  }
+  return null;
+}
+
 function installMockBridge() {
   const { contextBridge, ipcRenderer } = require('electron');
   let settings = { ...defaults };
+  const profiles = new Map();
   let pendingAnswer;
+  let pendingTurnId;
+  let turnSequence = 0;
   const callbacks = new Map();
   const calls = [];
   const failures = new Map();
@@ -37,6 +50,22 @@ function installMockBridge() {
       record('saveSettings', values);
       failIfRequested('saveSettings');
       settings = { ...settings, ...values };
+      if (settings.providerId === 'gemini') {
+        settings.apiKeySet = Boolean(values.apiKey || settings.apiKeySet);
+        settings.configured = Boolean(settings.apiKeySet && settings.conversationDirectory);
+      }
+      return { ...settings };
+    },
+    setActiveProvider: async (providerId) => {
+      record('setActiveProvider', providerId);
+      failIfRequested('setActiveProvider');
+      if (pendingAnswer) throw new Error('请等待本次回答结束后切换。');
+      profiles.set(settings.providerId, { ...settings });
+      settings = profiles.get(providerId) || {
+        ...defaults, providerId, providerLabel: 'Gemini', petName: 'Gemini',
+        modelId: require('../src/model-config').getDefaultModel(providerId),
+        conversationDirectory: '', configured: false,
+      };
       return { ...settings };
     },
     setPetForm: async (petForm) => {
@@ -49,8 +78,17 @@ function installMockBridge() {
     getWeather: async () => ({ city: '上海', condition: '晴', temperature: 24, feelsLike: 24, low: 18, high: 26, rainChance: 0 }),
     sendChat: (message) => {
       record('sendChat', message);
+      pendingTurnId = settings.providerId + '-' + (++turnSequence);
       return new Promise((resolve) => { pendingAnswer = resolve; });
     },
+    regenerateChat: async (turnId) => {
+      record('regenerateChat', turnId);
+      failIfRequested('regenerateChat');
+      pendingTurnId = turnId;
+      return new Promise(resolve => { pendingAnswer = resolve; });
+    },
+    copyText: async (text) => { record('copyText', text); failIfRequested('copyText'); return true; },
+    startVoiceInput: async () => { record('startVoiceInput', document.activeElement?.id); failIfRequested('startVoiceInput'); return true; },
     clearChat: async () => record('clearChat'),
     setIgnoreMouse: (ignore) => record('setIgnoreMouse', ignore),
     moveBy: (x, y) => record('moveBy', { x, y }),
@@ -73,11 +111,87 @@ function installMockBridge() {
     answer: (text) => {
       const resolve = pendingAnswer;
       pendingAnswer = undefined;
-      resolve?.({ kind: 'model', text });
+      resolve?.({ kind: 'model', text, turnId: pendingTurnId, removedTurnIds: [] });
     },
   });
   window.addEventListener('error', (event) => ipcRenderer.send('qa:renderer-error', event.message));
   window.addEventListener('unhandledrejection', (event) => ipcRenderer.send('qa:renderer-error', String(event.reason)));
+}
+
+async function verifyProviderSwitching({ window, evaluate, check, delay, settle, capture, waitFor, doubleClickPetAt }) {
+  await evaluate('holdHappyPose(false); openChat()');
+  await settle();
+  const buttons = await evaluate(`(() => {
+    const [toggle, reset, close] = ['switchProviderBtn', 'clearChatBtn', 'closeChatBtn'].map(id => document.getElementById(id).getBoundingClientRect());
+    return { sizes: [toggle, reset, close].map(rect => [rect.width, rect.height]),
+      gaps: [reset.left - toggle.right, close.left - reset.right] };
+  })()`);
+  check('provider switch matches adjacent buttons with equal spacing', buttons.sizes.every(size => size[0] === 31 && size[1] === 31) && Math.abs(buttons.gaps[0] - buttons.gaps[1]) < .1, buttons);
+  await evaluate('document.querySelector("#switchProviderBtn").click()');
+  await waitFor('settings.providerId === "gemini" && document.querySelector("#settingsPanel").classList.contains("open")');
+  const firstUse = await evaluate(`({ provider: document.documentElement.dataset.provider,
+    keyLabel: document.querySelector('#apiKeyLabel').textContent, key: document.querySelector('#apiKeyInput').value,
+    directory: document.querySelector('#conversationDirectoryInput').value,
+    avatar: document.querySelector('#avatarImage').getAttribute('src'),
+    surface: getComputedStyle(document.documentElement).getPropertyValue('--surface-rgb').trim(),
+    options: [...document.querySelector('#modelInput').querySelectorAll('option')].map(option => option.value),
+    label: document.querySelector('#modelInputValue').textContent,
+    original: getComputedStyle(document.querySelector('#petImage')).display,
+    gemini: getComputedStyle(document.querySelector('#geminiImage')).display,
+    registration: getComputedStyle(document.querySelector('#geminiHappyImage')).transform })`);
+  check('first Gemini switch has its own blank settings, portrait, palette and real model catalog',
+    firstUse.provider === 'gemini' && firstUse.keyLabel === 'Gemini API Key' && firstUse.key === '' && firstUse.directory === '' &&
+    firstUse.avatar.endsWith('/gemini-avatar.png') && firstUse.surface === '239, 232, 247' &&
+    firstUse.options.length >= 3 && firstUse.options.every(id => id.startsWith('gemini-')) && firstUse.label.startsWith('Gemini') &&
+    firstUse.original === 'none' && firstUse.gemini === 'block' && firstUse.registration === 'none', firstUse);
+  await capture('gemini-settings');
+  await evaluate(`document.querySelector('#apiKeyInput').value = 'gemini-ui-test-fixture';
+    document.querySelector('#conversationDirectoryInput').value = 'D:\\\\Desktopet\\\\Gemini记录';
+    document.querySelector('#settingsForm').requestSubmit();`);
+  await waitFor('!document.querySelector("#settingsPanel").classList.contains("open")');
+  check('saving Gemini settings configures only its active profile', await evaluate('settings.configured === true && window.__qa.snapshot().calls.filter(call => call.name === "saveSettings").at(-1).value.providerId === "gemini"'));
+  await evaluate('document.querySelector("#petVisual").style.animation = "none"');
+  await settle();
+  await capture('gemini-idle');
+  await evaluate('holdHappyPose(true)');
+  await settle();
+  check('Gemini original smile overlays only the feathered eye region over a stable opaque body', await evaluate(`getComputedStyle(document.querySelector('#geminiImage')).opacity === '1' && getComputedStyle(document.querySelector('#geminiHappyImage')).maskImage.includes('radial-gradient')`));
+  await capture('gemini-smile');
+  await evaluate('holdHappyPose(false); document.querySelector("#petVisual").style.animation = "none"');
+  const originalRect = await evaluate(`(() => { const rect = document.querySelector('#petVisual').getBoundingClientRect(); return { width: rect.width, height: rect.height, bottom: rect.bottom }; })()`);
+  const originalPoint = await evaluate(`(${opaquePetPoint.toString()})()`);
+  check('Gemini exposes an opaque point for native pointer interaction', Boolean(originalPoint), { point: originalPoint });
+  await doubleClickPetAt(originalPoint);
+  await delay(850);
+  const afterDoubleClick = await evaluate(`(() => {
+    const rect = document.querySelector('#petVisual').getBoundingClientRect();
+    return { width: rect.width, height: rect.height, bottom: rect.bottom,
+      displayed: [...document.querySelectorAll('.pet-image')].filter(image => getComputedStyle(image).display !== 'none').map(image => image.id),
+      form: document.querySelector('#petVisual').dataset.petForm,
+      calls: window.__qa.snapshot().calls.filter(call => call.name === 'setPetForm').length };
+  })()`);
+  check('Gemini native double click keeps its original pair and size without calling the hidden form switch',
+    Math.abs(afterDoubleClick.width - originalRect.width) < .1 && Math.abs(afterDoubleClick.height - originalRect.height) < .1 &&
+    Math.abs(afterDoubleClick.bottom - originalRect.bottom) < 1 && afterDoubleClick.form === 'original' &&
+    afterDoubleClick.calls === 0 && afterDoubleClick.displayed.join(',') === 'geminiImage,geminiHappyImage', afterDoubleClick);
+  await capture('gemini-doubleclick-original');
+  await evaluate('holdHappyPose(true)');
+  await settle();
+  check('Gemini original smile remains available after a disabled double click', await evaluate(`getComputedStyle(document.querySelector('#geminiImage')).opacity === '1' && getComputedStyle(document.querySelector('#geminiHappyImage')).opacity === '1'`));
+  await evaluate(`holdHappyPose(false); document.querySelector('#petVisual').style.animation = '';
+    document.querySelector('#chatInput').value = 'Gemini，陪我整理今天的计划。'; document.querySelector('#chatForm').requestSubmit();`);
+  await waitFor('window.__qa.snapshot().answerPending');
+  await evaluate('document.querySelector("#switchProviderBtn").click()');
+  check('an active Gemini answer keeps its provider locked while showing the thinking timer', await evaluate(`settings.providerId === 'gemini' && document.querySelector('#switchProviderBtn').disabled && document.querySelector('#thinkingElapsed').textContent.startsWith('已思考')`));
+  await evaluate('window.__qa.answer("Gemini 的独立回答。")');
+  await waitFor('!document.querySelector("#switchProviderBtn").disabled');
+  await evaluate('document.querySelector("#switchProviderBtn").click()');
+  await waitFor('settings.providerId === "deepseek"');
+  check('switching back restores DeepSeek settings, avatar and separate visible conversation', await evaluate(`document.querySelector('#apiKeyLabel').textContent === 'DeepSeek API Key' &&
+    document.querySelector('#avatarImage').getAttribute('src').endsWith('/character.png') &&
+    !document.querySelector('#messages').textContent.includes('Gemini 的独立回答。') &&
+    document.querySelector('#modelInput').value.startsWith('deepseek-') &&
+    getComputedStyle(document.querySelector('#geminiImage')).display === 'none'`));
 }
 
 async function verifyNeumorphicSettings({ window, evaluate, check, delay, settle, capture, waitFor }) {
@@ -808,6 +922,23 @@ async function verifyNeumorphicApplication({ window, evaluate, check, settle, de
         { textareaOutline: focusedInput.outlineStyle, textareaPaintedOutlineWidth: focusedInput.paintedOutlineWidth,
           composerOutline: focusedComposer.outlineStyle, composerPaintedOutlineWidth: focusedComposer.paintedOutlineWidth, composerBorder: focusedComposer.borderColor,
           composerBorderWidth: focusedComposer.borderWidth, ringContrast: borderContrast(focusedComposer) });
+      const longInput = await evaluate(`(() => {
+        const input = document.querySelector('#chatInput');
+        input.value = Array.from({ length: 24 }, (_, index) => '第' + (index + 1) + '行，保留长文字滚动。').join('\\n');
+        input.dispatchEvent(new Event('input', { bubbles: true })); input.scrollTop = 0;
+        const rect = input.getBoundingClientRect();
+        return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2),
+          scrollable: input.scrollHeight > input.clientHeight, scrollbar: getComputedStyle(input).scrollbarWidth,
+          webkitScrollbar: getComputedStyle(input, '::-webkit-scrollbar').display };
+      })()`);
+      await settle();
+      window.webContents.sendInputEvent({ type: 'mouseMove', x: longInput.x, y: longInput.y });
+      window.webContents.sendInputEvent({ type: 'mouseWheel', x: longInput.x, y: longInput.y, deltaY: -120, deltaX: 0, canScroll: true });
+      await waitFor('document.querySelector("#chatInput").scrollTop > 0');
+      check('chat input hides native scrollbar arrows while real mouse wheel still scrolls long text',
+        longInput.scrollable && longInput.scrollbar === 'none' && longInput.webkitScrollbar === 'none', longInput);
+      await capture('chat-input-hidden-scrollbar');
+      await evaluate(`const input = document.querySelector('#chatInput'); input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true })); input.focus();`);
       const keyboardMessage = 'Hello Desktopet';
       for (const character of keyboardMessage) window.webContents.sendInputEvent({ type: 'char', keyCode: character });
       await waitFor(`document.querySelector('#chatInput').value === ${JSON.stringify(keyboardMessage)}`);
@@ -824,6 +955,54 @@ async function verifyNeumorphicApplication({ window, evaluate, check, settle, de
       const answer = await read('.message.answer .bubble');
       check('model answer remains visible with its themed typography while the floating bubble stays hidden',
         material(answer) && soft(answer) && answer.fontSize === '14px' && answer.width > 0 && answer.height > 0 && await evaluate('window.__qaFloatingBubbleHidden()'));
+      const actionStyles = await evaluate(`(() => {
+        const row = document.querySelector('.message.answer[data-turn-id]'); window.__qaActionRow = row;
+        const microphone = document.querySelector('#voiceBtn'), send = document.querySelector('#sendBtn');
+        const button = element => { const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+          return { width: rect.width, height: rect.height, background: style.backgroundColor, shadow: style.boxShadow, radius: style.borderRadius }; };
+        return { microphone: button(microphone), send: button(send),
+          actions: [...row.querySelectorAll('.message-actions button')].map(element => {
+            const style = button(element), icon = element.querySelector('svg').getBoundingClientRect();
+            return { ...style, label: element.getAttribute('aria-label'), iconWidth: icon.width, iconHeight: icon.height };
+          }) };
+      })()`);
+      check('microphone matches the send button and answer actions remain tiny themed icon buttons',
+        actionStyles.microphone.width === 42 && actionStyles.microphone.height === 38 &&
+        JSON.stringify(actionStyles.microphone) === JSON.stringify(actionStyles.send) &&
+        actionStyles.actions.length === 2 && actionStyles.actions.every(button => button.width === 18 && button.height === 18 &&
+          button.iconWidth === 12 && button.iconHeight === 12 && button.label && button.shadow !== 'none'), actionStyles);
+      await capture('chat-voice-answer-actions');
+      await evaluate('window.__qaActionRow.querySelector(".answer-copy").click()');
+      await waitFor('window.__qa.snapshot().calls.some(call => call.name === "copyText")');
+      check('answer copy sends only exact answer text to the clipboard bridge', await evaluate(`window.__qa.snapshot().calls.filter(call => call.name === 'copyText').at(-1).value === window.__qaActionRow.querySelector('.bubble').textContent`));
+      await evaluate(`document.querySelector('#chatInput').value = '口述前的草稿'; document.querySelector('#chatInput').dispatchEvent(new Event('input'));
+        window.__qaSendCount = window.__qa.snapshot().calls.filter(call => call.name === 'sendChat').length;
+        document.querySelector('#voiceBtn').click();`);
+      await waitFor('window.__qa.snapshot().calls.some(call => call.name === "startVoiceInput")');
+      check('microphone focuses the existing draft without submitting or starting any real recorder in UI tests', await evaluate(`
+        window.__qa.snapshot().calls.filter(call => call.name === 'startVoiceInput').at(-1).value === 'chatInput' &&
+        document.querySelector('#chatInput').value === '口述前的草稿' &&
+        window.__qa.snapshot().calls.filter(call => call.name === 'sendChat').length === window.__qaSendCount`));
+      await evaluate(`window.__qaPriorAnswer = window.__qaActionRow.querySelector('.bubble').textContent;
+        window.__qaQuestionCount = document.querySelectorAll('.message.user').length;
+        window.__qaActionRow.querySelector('.answer-regenerate').click();`);
+      await waitFor('window.__qa.snapshot().answerPending');
+      check('regeneration keeps the existing answer visible and locks conflicting actions without clearing a draft', await evaluate(`
+        window.__qaActionRow.querySelector('.bubble').textContent === window.__qaPriorAnswer &&
+        document.querySelector('#sendBtn').disabled && document.querySelector('#switchProviderBtn').disabled && document.querySelector('#clearChatBtn').disabled &&
+        !window.__qaActionRow.querySelector('.answer-copy').disabled && document.querySelector('#chatInput').value === '口述前的草稿'`));
+      await evaluate('window.__qa.answer("这是一条重新生成的回答。");');
+      await waitFor('!document.querySelector("#sendBtn").disabled');
+      check('regeneration replaces the selected answer in place without duplicating its question', await evaluate(`
+        window.__qaActionRow.querySelector('.bubble').textContent === '这是一条重新生成的回答。' &&
+        document.querySelectorAll('.message.user').length === window.__qaQuestionCount &&
+        window.__qaActionRow.querySelectorAll('.message-actions').length === 1 && document.querySelector('#chatInput').value === '口述前的草稿'`));
+      await capture('chat-regenerated-answer');
+      await evaluate('document.querySelector("#chatInput").value = ""; document.querySelector("#chatInput").focus()');
+      await key('Tab');
+      check('keyboard navigation reaches microphone before send', await evaluate('document.activeElement.id === "voiceBtn"'));
+      await key('Tab');
+      check('keyboard navigation continues from microphone to send', await evaluate('document.activeElement.id === "sendBtn"'));
     } finally {
       await debuggerApi.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false });
       debuggerApi.detach();
@@ -1064,6 +1243,11 @@ async function verifyDesktopLayouts({ window, evaluate, check, settle, capture, 
     rect.right <= viewport.width + tolerance && rect.bottom <= viewport.height + tolerance;
   const samePosition = (rect, expected) => Math.abs(rect.left - expected.left) < .7 && Math.abs(rect.top - expected.top) < .7 &&
     Math.abs(rect.width - expected.width) < .7 && Math.abs(rect.height - expected.height) < .7;
+  const waitForOpenPanel = selector => waitFor(`(() => {
+    const panel = document.querySelector(${JSON.stringify(selector)});
+    const transform = getComputedStyle(panel).transform;
+    return panel.classList.contains('open') && new DOMMatrix(transform === 'none' ? undefined : transform).isIdentity;
+  })()`);
   await evaluate(`closePanels(); holdHappyPose(false); document.querySelector('#petVisual').style.animation = 'none';`);
   try {
     await verifyCrossScreenFrames({ window, evaluate, check, settle, waitFor });
@@ -1074,6 +1258,7 @@ async function verifyDesktopLayouts({ window, evaluate, check, settle, capture, 
       await evaluate(`applySettings({ scale: ${layout.scale} }); window.__qa.emit('desktopLayout', ${JSON.stringify(layout)}); window.__qa.emit('chat');
         showBubble('今天从哪里开始？', { duration: 120000 });`);
       await settle();
+      await waitForOpenPanel('#chatPanel');
       const chat = await geometry();
       const visiblePetWidth = Math.max(0, Math.min(chat.pet.right, chat.viewport.width) - Math.max(chat.pet.left, 0));
       const visiblePetRatio = visiblePetWidth / chat.pet.width;
@@ -1099,6 +1284,7 @@ async function verifyDesktopLayouts({ window, evaluate, check, settle, capture, 
       if (fixture.name === 'bottom-inside-1') await capture('desktop-bottom-inside-chat');
       await evaluate('window.__qa.emit("settings")');
       await settle();
+      await waitForOpenPanel('#settingsPanel');
       const settings = await geometry();
       check(`settings follows the independent panel bounds without moving the character: ${fixture.name}`,
         inside(settings.settings, settings.viewport) && samePosition(settings.settings, layout.panel) &&
@@ -1389,10 +1575,28 @@ async function runElectronChecks() {
   await waitFor('window.__qa.snapshot().answerPending');
   check('model request switches to happy pose and displays chat loading without a floating status',
     await evaluate('document.querySelector("#petVisual").classList.contains("happy") && document.querySelector("#typingMessage").getClientRects().length > 0 && window.__qaFloatingBubbleHidden()'));
+  const thinkingClockBefore = await evaluate('document.querySelector("#thinkingElapsed").textContent');
+  await delay(1200);
+  const thinkingDisplay = await evaluate(`(() => {
+    const elapsed = document.querySelector('#thinkingElapsed');
+    const dots = document.querySelector('#typingMessage .typing-dots');
+    const clock = elapsed.getBoundingClientRect();
+    const pulses = dots.getBoundingClientRect();
+    const bubble = elapsed.parentElement.getBoundingClientRect();
+    return { text: elapsed.textContent, dots: dots.children.length,
+      animation: getComputedStyle(dots.children[0]).animationName,
+      afterDots: clock.left >= pulses.right, inside: clock.right <= bubble.right,
+      role: elapsed.getAttribute('role'), live: elapsed.getAttribute('aria-live') };
+  })()`);
+  check('elapsed thinking clock advances after three animated dots and fits its bubble',
+    thinkingDisplay.text !== thinkingClockBefore && /^已思考 \d{2}:\d{2}(?::\d{2})?$/.test(thinkingDisplay.text) &&
+    thinkingDisplay.dots === 3 && thinkingDisplay.animation === 'dots' && thinkingDisplay.afterDots && thinkingDisplay.inside &&
+    thinkingDisplay.role === 'timer' && thinkingDisplay.live === 'off', thinkingDisplay);
   await capture('happy');
   const longAnswer = Array.from({ length: 180 }, (_, index) => `第 ${index + 1} 段：把任务拆成清晰的小步骤，完成一件后再继续下一件。保留每个想法与细节，也给自己留一点休息的空间。`).join('\n\n') + '\n\n完整回答的最后一行。';
   await evaluate(`window.__qa.answer(${JSON.stringify(longAnswer)})`);
   await waitFor('!document.querySelector("#sendBtn").disabled');
+  check('completed answer removes the elapsed thinking indicator', await evaluate('!document.querySelector("#thinkingElapsed")'));
   await settle();
   const answerGeometry = await evaluate(`(() => {
     const answer = document.querySelector('.message.answer .bubble');
@@ -1552,39 +1756,32 @@ async function runElectronChecks() {
     return { width: rect.width, height: rect.height, bottom: rect.bottom };
   })()`);
   await doubleClickPetAt(await evaluate('window.__qaFindPetPoint()'));
-  await waitFor('document.querySelector("#petVisual").dataset.petForm === "chibi"');
   await delay(850);
-  const chibiDisplay = await evaluate(`({
+  const unchangedDisplay = await evaluate(`({
     panelOpen: document.querySelector('#chatPanel').classList.contains('open'),
     savedForm: window.__qa.snapshot().settings.petForm,
     calls: window.__qa.snapshot().calls.filter(call => call.name === 'setPetForm').map(call => call.value),
     original: getComputedStyle(document.querySelector('#petImage')).display,
     chibi: getComputedStyle(document.querySelector('#petChibiImage')).display,
-    happyTransform: getComputedStyle(document.querySelector('#petChibiHappyImage')).transform,
+    visibleForm: document.querySelector('#petVisual').dataset.petForm,
     rect: (() => { const rect = document.querySelector('#petVisual').getBoundingClientRect();
       return { width: rect.width, height: rect.height, bottom: rect.bottom }; })(),
     point: window.__qaFindPetPoint(),
-    imageSizes: ['#petChibiImage', '#petChibiHappyImage'].map(selector => {
-      const image = document.querySelector(selector); return [image.naturalWidth, image.naturalHeight];
-    }),
   })`);
-  check('native double click switches to the preloaded chibi pair without toggling chat',
-    chibiDisplay.savedForm === 'chibi' && chibiDisplay.calls.at(-1) === 'chibi' &&
-    !chibiDisplay.panelOpen && chibiDisplay.original === 'none' && chibiDisplay.chibi === 'block' &&
-    chibiDisplay.happyTransform === 'none' && Boolean(chibiDisplay.point) &&
-    chibiDisplay.imageSizes[0].join(',') === chibiDisplay.imageSizes[1].join(','), chibiDisplay);
-  check('chibi scales both axes to 70 percent while keeping the feet anchored',
-    Math.abs(chibiDisplay.rect.width / originalPetRect.width - 0.7) < 0.002 &&
-    Math.abs(chibiDisplay.rect.height / originalPetRect.height - 0.7) < 0.002 &&
-    Math.abs(chibiDisplay.rect.bottom - originalPetRect.bottom) < 1,
-    { originalPetRect, chibiRect: chibiDisplay.rect });
-  await capture('chibi-idle');
+  check('native double click keeps the original character without toggling chat or saving a small form',
+    unchangedDisplay.savedForm === 'original' && unchangedDisplay.visibleForm === 'original' && unchangedDisplay.calls.length === 0 &&
+    !unchangedDisplay.panelOpen && unchangedDisplay.original === 'block' && unchangedDisplay.chibi === 'none' &&
+    Boolean(unchangedDisplay.point), unchangedDisplay);
+  check('disabled small form switching preserves the original size and feet anchor',
+    Math.abs(unchangedDisplay.rect.width - originalPetRect.width) < .1 &&
+    Math.abs(unchangedDisplay.rect.height - originalPetRect.height) < .1 &&
+    Math.abs(unchangedDisplay.rect.bottom - originalPetRect.bottom) < 1,
+    { originalPetRect, afterDoubleClick: unchangedDisplay.rect });
+  await capture('doubleclick-original');
   await evaluate('openChat(); holdHappyPose(true)');
-  await capture('chibi-smile');
-  await doubleClickPetAt(chibiDisplay.point);
-  await waitFor('document.querySelector("#petVisual").dataset.petForm === "original"');
+  await doubleClickPetAt(unchangedDisplay.point);
   await delay(850);
-  check('native double click returns to the original form while keeping open chat and a held smile',
+  check('disabled native double click keeps open chat and a held original smile',
     await evaluate(`document.querySelector('#chatPanel').classList.contains('open') &&
       document.querySelector('#petVisual').classList.contains('happy') && window.__qa.snapshot().settings.petForm === 'original' &&
       getComputedStyle(document.querySelector('#petChibiImage')).display === 'none'`));
@@ -1592,6 +1789,7 @@ async function runElectronChecks() {
   await evaluate('applySettings({ scale: 1.18 }); window.__qa.emit("settings")');
   check('opening settings at the largest stored character size does not reveal the floating bubble', await evaluate('window.__qaFloatingBubbleHidden()'));
   await verifyDesktopLayouts({ window, evaluate, check, settle, capture, waitFor });
+  await verifyProviderSwitching({ window, evaluate, check, delay, settle, capture, waitFor, doubleClickPetAt });
   check('renderer raised no errors', rendererErrors.length === 0, { rendererErrors });
   check('no external requests attempted', networkRequests.length === 0, { networkRequests });
   fs.writeFileSync(path.join(outputDirectory, 'results.json'), JSON.stringify({ passed: true, checks: results }, null, 2));

@@ -193,4 +193,4 @@ async function searchWeb(query, { apiKey, fetchImpl = globalThis.fetch, signal }
   }
 }
 
-module.exports = { searchWeb };
+module.exports = { searchWeb, sourceUrl };

@@ -20,14 +20,16 @@ async function rendererHarness(options = {}) {
   const ids = new Map();
   let hitTargetId = 'petVisual';
   const bridgeEvents = new Map();
-  const calls = { saveSettings: [], setPetForm: [], sendChat: [], moveBy: [], setIgnoreMouse: [], previewScale: [], spoken: [], chooseDirectory: 0 };
+  const calls = { saveSettings: [], setPetForm: [], setActiveProvider: [], sendChat: [], regenerateChat: [], copyText: [], startVoiceInput: [], clearChat: [], moveBy: [], setIgnoreMouse: [], previewScale: [], spoken: [], chooseDirectory: 0 };
+  let turnSequence = 0;
   const opacityDefaults = { petOpacity: 100, chatOpacity: 80, messageOpacity: 88, inputOpacity: 92, textOpacity: 100, bubbleOpacity: 50 };
   let saved = {
-    petName: 'Desktopet', city: '上海', modelId: 'deepseek-flash', reasoningEffort: 'max', scale: 1,
+    providerId: 'deepseek', petName: 'Desktopet', city: '上海', modelId: 'deepseek-flash', reasoningEffort: 'max', scale: 1,
     proactiveEnabled: true, voiceEnabled: false,
     quietStart: 23, quietEnd: 8, alwaysOnTop: true, launchAtLogin: false,
     conversationDirectory: path.resolve('example-conversations'), ...opacityDefaults, ...options.settings,
   };
+  const profiles = new Map();
   function schedule(callback, delay, interval = 0) {
     const id = nextTimer++;
     timers.set(id, { callback, at: now + Number(delay), interval });
@@ -179,6 +181,23 @@ async function rendererHarness(options = {}) {
       calls.saveSettings.push({ ...next });
       if (options.saveError) throw new Error(options.saveError);
       saved = { ...saved, ...next };
+      if (saved.providerId === 'gemini') {
+        saved.apiKeySet = Boolean(next.apiKey || saved.apiKeySet);
+        saved.configured = Boolean(saved.apiKeySet && saved.conversationDirectory);
+      }
+      return { ...saved };
+    },
+    setActiveProvider: async (providerId) => {
+      calls.setActiveProvider.push(providerId);
+      if (options.providerError) throw new Error(options.providerError);
+      profiles.set(saved.providerId, { ...saved });
+      saved = profiles.get(providerId) || {
+        ...saved, ...opacityDefaults, providerId,
+        petName: providerId === 'gemini' ? 'Gemini' : 'Desktopet',
+        petForm: 'original', modelId: window.modelConfig.getDefaultModel(providerId),
+        conversationDirectory: '', apiKeySet: false, configured: false,
+        ...(options.profiles?.[providerId] || {}),
+      };
       return { ...saved };
     },
     setPetForm: async (petForm) => {
@@ -189,7 +208,23 @@ async function rendererHarness(options = {}) {
     },
     sendChat: async (text) => {
       calls.sendChat.push(text);
-      return options.sendChat ? options.sendChat(text) : { text: '已回答。', kind: 'model' };
+      const result = options.sendChat ? await options.sendChat(text) : { text: '已回答。', kind: 'model' };
+      return result.error ? result : { turnId: `${saved.providerId}-${++turnSequence}`, ...result };
+    },
+    regenerateChat: async (turnId) => {
+      calls.regenerateChat.push(turnId);
+      if (options.regenerateError) throw new Error(options.regenerateError);
+      return options.regenerateChat ? options.regenerateChat(turnId) : { text: '重新生成的回答。', kind: 'model', turnId, removedTurnIds: [] };
+    },
+    copyText: async (text) => {
+      calls.copyText.push(text);
+      if (options.copyError) throw new Error(options.copyError);
+      return true;
+    },
+    startVoiceInput: async () => {
+      calls.startVoiceInput.push(document.activeElement?.id);
+      if (options.voiceError) throw new Error(options.voiceError);
+      return options.startVoiceInput ? options.startVoiceInput() : true;
     },
     getWeather: async () => {
       if (options.weatherError) throw new Error(options.weatherError);
@@ -202,7 +237,7 @@ async function rendererHarness(options = {}) {
     },
     setIgnoreMouse: (value) => calls.setIgnoreMouse.push(value),
     moveBy: (...values) => calls.moveBy.push(values),
-    clearChat: async () => true,
+    clearChat: async () => { calls.clearChat.push(true); return true; },
     clearApiKey: async () => {
       if (options.clearKeyError) throw new Error(options.clearKeyError);
       saved.apiKeySet = false;
@@ -226,7 +261,7 @@ async function rendererHarness(options = {}) {
     petAPI: api, location: { search: '' }, innerWidth: 780, innerHeight: 720,
     speechSynthesis: { cancel() {}, speak: (utterance) => calls.spoken.push(utterance.text) },
     getComputedStyle: (element) => options.imageStyle || {
-      transform: element?.classList.contains('pet-image-chibi') ? 'none' : 'matrix(1,0,0,1,12.59375,0)',
+      transform: element?.classList.contains('pet-image-chibi') || element?.classList.contains('pet-image-gemini') ? 'none' : 'matrix(1,0,0,1,12.59375,0)',
       width: '403px', height: '604px',
     },
   });
@@ -261,7 +296,11 @@ async function rendererHarness(options = {}) {
   vm.runInContext(intentSource, context, { filename: 'chat-intent.js' });
   window.chatIntent = context.chatIntent;
   for (const filename of ['model-config.js', 'custom-select.js']) {
-    vm.runInContext(await fs.readFile(path.join(__dirname, '..', 'src', filename), 'utf8'), context, { filename });
+    let moduleSource = await fs.readFile(path.join(__dirname, '..', 'src', filename), 'utf8');
+    if (filename === 'model-config.js' && options.chibiEnabled) {
+      moduleSource = moduleSource.replace('const CHIBI_ENABLED = false;', 'const CHIBI_ENABLED = true;');
+    }
+    vm.runInContext(moduleSource, context, { filename });
   }
   window.customSelect = context.customSelect;
   let source = await fs.readFile(path.join(__dirname, '..', 'src', 'renderer.js'), 'utf8');

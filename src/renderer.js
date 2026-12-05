@@ -13,6 +13,15 @@ const els = {
   petHappyImage: document.querySelector('#petHappyImage'),
   petChibiImage: document.querySelector('#petChibiImage'),
   petChibiHappyImage: document.querySelector('#petChibiHappyImage'),
+  geminiImage: document.querySelector('#geminiImage'),
+  geminiHappyImage: document.querySelector('#geminiHappyImage'),
+  geminiChibiImage: document.querySelector('#geminiChibiImage'),
+  geminiChibiHappyImage: document.querySelector('#geminiChibiHappyImage'),
+  avatarImage: document.querySelector('#avatarImage'),
+  switchProviderBtn: document.querySelector('#switchProviderBtn'),
+  clearChatBtn: document.querySelector('#clearChatBtn'),
+  settingsTitle: document.querySelector('#settingsTitle'),
+  apiKeyLabel: document.querySelector('#apiKeyLabel'),
   speechBubble: document.querySelector('#speechBubble'),
   bubbleText: document.querySelector('#bubbleText'),
   sparkles: document.querySelector('#sparkles'),
@@ -20,6 +29,7 @@ const els = {
   chatForm: document.querySelector('#chatForm'),
   chatInput: document.querySelector('#chatInput'),
   sendBtn: document.querySelector('#sendBtn'),
+  voiceBtn: document.querySelector('#voiceBtn'),
   settingsForm: document.querySelector('#settingsForm'),
   settingsFeedback: document.querySelector('#settingsFeedback'),
   petNameInput: document.querySelector('#petNameInput'),
@@ -43,6 +53,7 @@ const OPACITY_FIELDS = {
 };
 
 let settings = {
+  providerId: 'deepseek',
   petName: 'Desktopet',
   petForm: 'original',
   city: '上海',
@@ -57,8 +68,12 @@ let happyPoseTimer;
 let petClickTimer;
 let petFormSwitching = false;
 let lastPetPointerWasClick = false;
-let deepSeekPoseActive = false;
+let modelPoseActive = false;
 let chatBusy = false;
+let providerSwitching = false;
+const providerMessages = new Map();
+const answerActions = new WeakMap();
+let voiceStarting = false;
 let lastReminderAt = Date.now();
 let greetingIndex = 0;
 let ignoringMouse = true;
@@ -121,7 +136,10 @@ function setMouseIgnore(ignore) {
   api?.setIgnoreMouse(ignore);
 }
 
-function petImages(form = settings.petForm) {
+function petImages(form = settings.petForm, providerId = settings.providerId) {
+  if (providerId === 'gemini') return form === 'chibi'
+    ? [els.geminiChibiImage, els.geminiChibiHappyImage]
+    : [els.geminiImage, els.geminiHappyImage];
   return form === 'chibi'
     ? [els.petChibiImage, els.petChibiHappyImage]
     : [els.petImage, els.petHappyImage];
@@ -170,13 +188,15 @@ function prepareAlphaMap() {
     const context = canvas.getContext('2d', { willReadFrequently: true });
     if (!context) return;
     context.drawImage(image, 0, 0);
-    context.save();
-    context.setTransform(
-      registration.a, registration.b, registration.c, registration.d,
-      offsetX, offsetY,
-    );
-    context.drawImage(happyImage, 0, 0, imageWidth, imageHeight);
-    context.restore();
+    if (settings.providerId !== 'gemini') {
+      context.save();
+      context.setTransform(
+        registration.a, registration.b, registration.c, registration.d,
+        offsetX, offsetY,
+      );
+      context.drawImage(happyImage, 0, 0, imageWidth, imageHeight);
+      context.restore();
+    }
     alphaCanvas = canvas;
     alphaContext = context;
   } catch {
@@ -193,13 +213,26 @@ function updateMousePassThrough(event) {
 
 function applySettings(next) {
   const previousForm = settings.petForm;
+  const previousProvider = settings.providerId;
   settings = { ...settings, ...next };
-  settings.petForm = settings.petForm === 'chibi' ? 'chibi' : 'original';
+  settings.providerId = settings.providerId === 'gemini' ? 'gemini' : 'deepseek';
+  const providerLabel = settings.providerId === 'gemini' ? 'Gemini' : 'DeepSeek';
+  document.documentElement.dataset.provider = settings.providerId;
+  els.petVisual.dataset.provider = settings.providerId;
+  settings.petForm = modelConfig.getVisiblePetForm(settings.petForm);
   els.petVisual.dataset.petForm = settings.petForm;
-  if (settings.petForm !== previousForm) prepareAlphaMap();
-  settings.modelId = modelConfig.normalizeModelId(settings.modelId);
+  els.avatarImage.setAttribute('src', settings.providerId === 'gemini' ? '../assets/gemini-avatar.png' : '../assets/character.png');
+  els.apiKeyLabel.textContent = `${providerLabel} API Key`;
+  els.settingsTitle.textContent = `${providerLabel} 设置`;
+  const switchLabel = `切换到 ${settings.providerId === 'gemini' ? 'DeepSeek' : 'Gemini'}`;
+  els.switchProviderBtn.setAttribute('title', switchLabel);
+  els.switchProviderBtn.setAttribute('aria-label', switchLabel);
+  if (settings.petForm !== previousForm || settings.providerId !== previousProvider) prepareAlphaMap();
+  settings.modelId = modelConfig.normalizeModelId(settings.modelId, settings.providerId);
+  if (settings.providerId !== previousProvider) settingsSelects[0]?.setOptions(modelConfig.getModelOptions(settings.providerId));
   applyVisualSettings(settings);
   syncPetName(settings.petName);
+  syncModelSettings();
 }
 
 function applyVisualSettings(values) {
@@ -227,7 +260,8 @@ function previewVisualSettings() {
 }
 
 function syncPetName(name) {
-  const cleanName = String(name || 'Desktopet').trim() || 'Desktopet';
+  const fallbackName = settings.providerId === 'gemini' ? 'Gemini' : 'Desktopet';
+  const cleanName = String(name || fallbackName).trim() || fallbackName;
   document.querySelectorAll('[data-pet-name]').forEach((element) => {
     element.textContent = cleanName;
   });
@@ -291,7 +325,7 @@ function animateHello() {
 }
 
 function updateHappyPose() {
-  els.petVisual.classList.toggle('happy', deepSeekPoseActive || Boolean(happyPoseTimer));
+  els.petVisual.classList.toggle('happy', modelPoseActive || Boolean(happyPoseTimer));
 }
 
 function showHappyPose(duration = 800) {
@@ -311,7 +345,8 @@ function clearPetClick() {
 async function togglePetForm(event) {
   event.preventDefault();
   clearPetClick();
-  if (petFormSwitching || dragState || !lastPetPointerWasClick || event.button > 0) return;
+  if (!modelConfig.CHIBI_ENABLED) return;
+  if (petFormSwitching || providerSwitching || dragState || !lastPetPointerWasClick || event.button > 0) return;
   petFormSwitching = true;
   const petForm = settings.petForm === 'chibi' ? 'original' : 'chibi';
   try {
@@ -337,11 +372,126 @@ async function togglePetForm(event) {
 }
 
 function holdHappyPose(active) {
-  deepSeekPoseActive = Boolean(active);
+  modelPoseActive = Boolean(active);
   updateHappyPose();
 }
 
-function addMessage(role, text, id = '') {
+async function switchProvider() {
+  if (chatBusy || providerSwitching || voiceStarting || petFormSwitching || dragState) return;
+  providerSwitching = true;
+  syncAnswerActions();
+  els.switchProviderBtn.disabled = true;
+  clearPetClick();
+  closeSettingsSelects(true);
+  const targetProvider = settings.providerId === 'gemini' ? 'deepseek' : 'gemini';
+  try {
+    const images = modelConfig.CHIBI_ENABLED
+      ? [...petImages('original', targetProvider), ...petImages('chibi', targetProvider)]
+      : petImages('original', targetProvider);
+    await Promise.all(images.map(async image => {
+      if (typeof image.decode === 'function') {
+        try { await image.decode(); } catch { throw new Error('人物形象暂时无法加载，请稍后再试。'); }
+      }
+      if (!image.complete || image.naturalWidth <= 0 || image.naturalHeight <= 0) throw new Error('人物形象暂时无法加载，请稍后再试。');
+    }));
+    const updated = await api.setActiveProvider(targetProvider);
+    const { petLayout, ...next } = updated;
+    providerMessages.set(settings.providerId, Array.from(els.messages.children));
+    clearTimeout(happyPoseTimer);
+    happyPoseTimer = null;
+    applySettings(next);
+    applyDesktopLayout(petLayout);
+    updateHappyPose();
+    els.apiKeyInput.value = '';
+    els.messages.replaceChildren(...(providerMessages.get(settings.providerId) || []));
+    if (!els.messages.children.length) addMessage('assistant', randomInitialGreeting());
+    els.messages.scrollTop = els.messages.scrollHeight;
+    showSettingsFeedback();
+    if (settings.configured === false) openSettings();
+    else openChat();
+  } catch (error) {
+    addMessage('system', error.message || '暂时无法切换，请稍后再试。');
+    openChat();
+  } finally {
+    providerSwitching = false;
+    els.switchProviderBtn.disabled = chatBusy;
+    syncAnswerActions();
+  }
+}
+
+const ANSWER_ICONS = {
+  regenerate: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></svg>',
+  copied: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>',
+};
+
+function syncAnswerActions() {
+  for (const row of Array.from(els.messages.children)) {
+    const actions = answerActions.get(row);
+    if (actions) actions.regenerate.disabled = chatBusy || providerSwitching;
+  }
+}
+
+function showAnswerFeedback(row, text = '') {
+  const actions = answerActions.get(row);
+  if (!actions) return;
+  if (!text) {
+    actions.feedback?.remove();
+    actions.feedback = null;
+    return;
+  }
+  if (!actions.feedback) {
+    actions.feedback = document.createElement('div');
+    actions.feedback.className = 'answer-feedback';
+    actions.feedback.setAttribute('role', 'status');
+    row.appendChild(actions.feedback);
+  }
+  actions.feedback.textContent = text;
+}
+
+function attachAnswerActions(row, bubble) {
+  row.classList.add('has-actions');
+  const toolbar = document.createElement('div');
+  toolbar.className = 'message-actions';
+  const buttons = {};
+  for (const [name, label] of [['regenerate', '重新生成'], ['copy', '复制']]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `answer-action answer-${name}`;
+    button.setAttribute('title', name === 'regenerate' ? '重新生成，从这条回答继续对话' : label);
+    button.setAttribute('aria-label', label);
+    button.innerHTML = ANSWER_ICONS[name];
+    toolbar.appendChild(button);
+    buttons[name] = button;
+  }
+  answerActions.set(row, buttons);
+  buttons.regenerate.disabled = chatBusy || providerSwitching;
+  buttons.regenerate.addEventListener('click', () => regenerateAnswer(row));
+  buttons.copy.addEventListener('click', async () => {
+    if (buttons.copy.disabled) return;
+    buttons.copy.disabled = true;
+    showAnswerFeedback(row);
+    try {
+      await api.copyText(bubble.textContent);
+      clearTimeout(buttons.copyTimer);
+      buttons.copy.innerHTML = ANSWER_ICONS.copied;
+      buttons.copy.classList.add('copied');
+      buttons.copy.setAttribute('aria-label', '已复制');
+      buttons.copyTimer = setTimeout(() => {
+        buttons.copy.innerHTML = ANSWER_ICONS.copy;
+        buttons.copy.classList.remove('copied');
+        buttons.copy.setAttribute('aria-label', '复制');
+      }, 1600);
+    } catch (error) {
+      showAnswerFeedback(row, error.message || '复制失败，请重试。');
+    } finally {
+      buttons.copy.disabled = false;
+    }
+  });
+  row.appendChild(toolbar);
+}
+
+function addMessage(role, text, id = '', { turnId, kind = 'model' } = {}) {
   const row = document.createElement('div');
   row.className = `message ${role}`;
   if (id) row.id = id;
@@ -349,21 +499,57 @@ function addMessage(role, text, id = '') {
   bubble.className = 'bubble';
   bubble.textContent = text;
   row.appendChild(bubble);
+  if (role.startsWith('assistant') && turnId) {
+    row.dataset.turnId = turnId;
+    row.dataset.answerKind = kind;
+    attachAnswerActions(row, bubble);
+  }
   els.messages.appendChild(row);
   els.messages.scrollTop = els.messages.scrollHeight;
   return row;
 }
 
-function addTyping() {
+function addTyping(usesModel = true) {
   const row = document.createElement('div');
   row.className = 'message assistant';
   row.id = 'typingMessage';
   const bubble = document.createElement('div');
-  bubble.className = 'bubble';
-  bubble.innerHTML = '<span class="typing-dots"><i></i><i></i><i></i></span>';
+  bubble.className = 'bubble thinking-status';
+  const dots = document.createElement('span');
+  dots.className = 'typing-dots';
+  dots.setAttribute('aria-hidden', 'true');
+  dots.innerHTML = '<i></i><i></i><i></i>';
+  const elapsed = document.createElement('span');
+  elapsed.id = 'thinkingElapsed';
+  elapsed.className = 'thinking-elapsed';
+  elapsed.setAttribute('role', 'timer');
+  elapsed.setAttribute('aria-live', 'off');
+  bubble.appendChild(dots);
+  bubble.appendChild(elapsed);
   row.appendChild(bubble);
   els.messages.appendChild(row);
+  const startedAt = Date.now();
+  const updateElapsed = () => {
+    const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor(seconds / 60) % 60;
+    const clock = [hours ? String(hours).padStart(2, '0') : null,
+      String(minutes).padStart(2, '0'), String(seconds % 60).padStart(2, '0')].filter(part => part !== null).join(':');
+    elapsed.textContent = `${usesModel ? '已思考' : '已等待'} ${clock}`;
+  };
+  updateElapsed();
+  const timer = setInterval(() => {
+    if (document.querySelector('#typingMessage') !== row) {
+      clearInterval(timer);
+      return;
+    }
+    updateElapsed();
+  }, 1000);
   els.messages.scrollTop = els.messages.scrollHeight;
+  return () => {
+    clearInterval(timer);
+    row.remove();
+  };
 }
 
 function openChat() {
@@ -417,7 +603,7 @@ function populateSettingsForm() {
   els.petNameInput.value = settings.petName || '';
   els.cityInput.value = settings.city || '';
   els.apiKeyInput.value = '';
-  els.apiKeyInput.placeholder = settings.apiKeySet ? '已安全保存；留空即不修改' : 'sk-…';
+  els.apiKeyInput.placeholder = settings.apiKeySet ? '已安全保存；留空即不修改' : settings.providerId === 'gemini' ? '输入 Gemini API Key' : 'sk-…';
   syncModelSettings();
   for (const [name, [, fallback]] of Object.entries(OPACITY_FIELDS)) {
     const value = settings[name] ?? fallback;
@@ -472,44 +658,106 @@ function isTimeQuestion(message) {
 
 async function sendChat(message) {
   const value = String(message || '').trim();
-  if (!value || chatBusy) return;
+  if (!value || chatBusy || providerSwitching) return;
+  if (settings.providerId === 'gemini' && settings.configured === false) {
+    openSettings();
+    return;
+  }
   openChat();
-  addMessage('user', value);
+  const questionRow = addMessage('user', value);
   els.chatInput.value = '';
   els.chatInput.style.height = 'auto';
 
   const usesModel = !isWeatherQuestion(value) && !isTimeQuestion(value);
+  await requestAnswer(() => api.sendChat(value), {
+    usesModel,
+    onSuccess(result) {
+      if (result.turnId) questionRow.dataset.turnId = result.turnId;
+      addMessage(result.kind === 'model' ? 'assistant answer' : 'assistant', result.text, '', result);
+    },
+  });
+}
+
+async function regenerateAnswer(row) {
+  if (chatBusy || providerSwitching || !row.dataset.turnId || !els.messages.contains(row)) return;
+  const bubble = row.children[0];
+  showAnswerFeedback(row);
+  await requestAnswer(() => api.regenerateChat(row.dataset.turnId), {
+    usesModel: row.dataset.answerKind === 'model',
+    onSuccess(result) {
+      const rows = Array.from(els.messages.children);
+      for (const later of rows.slice(rows.indexOf(row) + 1)) later.remove();
+      bubble.textContent = result.text;
+      row.dataset.answerKind = result.kind;
+      const actions = answerActions.get(row);
+      clearTimeout(actions.copyTimer);
+      actions.copy.innerHTML = ANSWER_ICONS.copy;
+      actions.copy.classList.remove('copied');
+      actions.copy.setAttribute('aria-label', '复制');
+      els.messages.scrollTop = els.messages.scrollHeight;
+    },
+    onError(message) { showAnswerFeedback(row, message); },
+  });
+}
+
+async function requestAnswer(request, { usesModel, onSuccess, onError }) {
   chatBusy = true;
   els.sendBtn.disabled = true;
+  els.clearChatBtn.disabled = true;
+  els.switchProviderBtn.disabled = true;
+  syncAnswerActions();
   if (usesModel) {
     holdHappyPose(true);
     els.petVisual.classList.add('thinking');
     showBubble('老师，让我想想...', { duration: 175000 });
-  } else if (isWeatherQuestion(value)) {
-    showBubble('我正在看看窗外的天气…', { duration: 175000 });
   }
-  addTyping();
+  const stopTyping = addTyping(usesModel);
   try {
-    const result = await api.sendChat(value);
+    const result = await request();
+    stopTyping();
+    if (result.error) {
+      if (result.archiveError) addMessage('system', result.archiveError);
+      throw new Error(result.error);
+    }
+    if (typeof result.text !== 'string' || !result.text.trim()) throw new Error('暂时没有收到完整回答，请重试。');
+    onSuccess(result);
     if (result.archiveError) addMessage('system', result.archiveError);
-    if (result.error) throw new Error(result.error);
-    document.querySelector('#typingMessage')?.remove();
-    addMessage(result.kind === 'model' ? 'assistant answer' : 'assistant', result.text);
     showBubble(result.kind === 'model' ? '老师，complete！' : result.text, {
       duration: result.kind === 'model' ? 5200 : 10500, voice: true,
     });
   } catch (error) {
-    document.querySelector('#typingMessage')?.remove();
+    stopTyping();
     const message = error.message || '暂时没能连上聊天服务，请稍后再试。';
-    addMessage('system', message);
+    if (onError) onError(message);
+    else addMessage('system', message);
     showBubble(message, { duration: 9500 });
     if (/API Key|401|authentication/i.test(message)) setTimeout(openSettings, 700);
   } finally {
     chatBusy = false;
     els.sendBtn.disabled = false;
+    els.clearChatBtn.disabled = false;
+    els.switchProviderBtn.disabled = providerSwitching;
+    syncAnswerActions();
     els.petVisual.classList.remove('thinking');
     holdHappyPose(false);
     els.chatInput.focus();
+  }
+}
+
+async function startVoiceInput() {
+  if (voiceStarting || providerSwitching) return;
+  voiceStarting = true;
+  els.voiceBtn.disabled = true;
+  els.switchProviderBtn.disabled = true;
+  els.chatInput.focus();
+  try {
+    await api.startVoiceInput();
+  } catch (error) {
+    addMessage('system', error.message || '暂时无法打开语音输入，请检查麦克风和 Windows 语音设置。');
+  } finally {
+    voiceStarting = false;
+    els.voiceBtn.disabled = false;
+    els.switchProviderBtn.disabled = chatBusy || providerSwitching;
   }
 }
 
@@ -536,10 +784,11 @@ async function saveSettings(event) {
   closeSettingsSelects();
   showSettingsFeedback();
   const next = {
+    providerId: settings.providerId,
     petName: els.petNameInput.value,
     city: els.cityInput.value,
     apiKey: els.apiKeyInput.value,
-    modelId: modelConfig.normalizeModelId(els.modelInput.value),
+    modelId: modelConfig.normalizeModelId(els.modelInput.value, settings.providerId),
     ...(FLOATING_BUBBLE_ENABLED ? {
       proactiveEnabled: els.proactiveInput.checked,
       voiceEnabled: els.voiceInput.checked,
@@ -558,6 +807,7 @@ async function saveSettings(event) {
     applySettings(saved);
     closeSettingsSelects(true);
     els.settingsPanel.classList.remove('open');
+    if (settings.providerId === 'gemini') openChat();
     showBubble('设置保存好了。', { duration: 5200 });
   } catch (error) {
     showSettingsFeedback(error.message || '设置保存失败了。', { error: true });
@@ -565,7 +815,7 @@ async function saveSettings(event) {
 }
 
 function beginDrag(event) {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || providerSwitching) return;
   lastPetPointerWasClick = false;
   dragState = { screenX: event.screenX, screenY: event.screenY, moved: 0 };
   els.petVisual.classList.add('dragging');
@@ -607,7 +857,7 @@ function endDrag(event) {
 }
 
 function wireEvents() {
-  for (const image of [...petImages('original'), ...petImages('chibi')]) {
+  for (const image of ['deepseek', 'gemini'].flatMap(provider => [...petImages('original', provider), ...petImages('chibi', provider)])) {
     image.addEventListener('load', prepareAlphaMap);
     image.addEventListener('error', prepareAlphaMap);
   }
@@ -642,13 +892,16 @@ function wireEvents() {
   document.querySelector('#contextQuitBtn').addEventListener('click', () => api.quit());
   document.querySelector('#closeChatBtn').addEventListener('click', closePanels);
   document.querySelector('#closeSettingsBtn').addEventListener('click', closePanels);
-  document.querySelector('#clearChatBtn').addEventListener('click', async () => {
+  els.switchProviderBtn.addEventListener('click', switchProvider);
+  els.clearChatBtn.addEventListener('click', async () => {
+    if (chatBusy || providerSwitching) return;
     await api.clearChat();
     els.messages.replaceChildren();
     addMessage('assistant', randomInitialGreeting());
   });
 
   els.chatForm.addEventListener('submit', (event) => { event.preventDefault(); sendChat(els.chatInput.value); });
+  els.voiceBtn.addEventListener('click', startVoiceInput);
   els.chatInput.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
@@ -695,7 +948,8 @@ function wireEvents() {
       await api.clearApiKey();
       settings.apiKeySet = false;
       els.apiKeyInput.value = '';
-      els.apiKeyInput.placeholder = 'sk-…';
+      els.apiKeyInput.placeholder = settings.providerId === 'gemini' ? '输入 Gemini API Key' : 'sk-…';
+      if (settings.providerId === 'gemini') settings.configured = false;
       showSettingsFeedback('已清除保存的 API Key。');
     } catch (error) {
       showSettingsFeedback(error.message || '暂时无法清除 API Key。', { error: true });
@@ -723,7 +977,7 @@ async function init() {
     footer: document.querySelector('#settingsActions'),
   };
   settingsSelects = [
-    window.customSelect.create({ ...selectContext, select: els.modelInput, options: modelConfig.MODEL_OPTIONS }),
+    window.customSelect.create({ ...selectContext, select: els.modelInput, options: modelConfig.getModelOptions('deepseek') }),
   ];
   wireEvents();
   api.onDesktopLayout?.(applyDesktopLayout);
@@ -752,7 +1006,7 @@ async function init() {
 init();
 
 function syncModelSettings() {
-  els.modelInput.value = modelConfig.normalizeModelId(settings.modelId);
+  els.modelInput.value = modelConfig.normalizeModelId(settings.modelId, settings.providerId);
   settingsSelects.forEach((control) => control.sync());
 }
 

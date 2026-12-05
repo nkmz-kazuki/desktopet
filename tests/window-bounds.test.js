@@ -257,7 +257,7 @@ test('a pet whose feet cross a stacked display boundary restores on the screen c
 });
 
 test('switching and dragging the smaller form updates panel placement and safely reclamps the original', async (t) => {
-  const harness = await mainHarness(t, { displays: [primary], saved: { scale: 1, petPosition: { x: 700, y: 800 } } });
+  const harness = await mainHarness(t, { chibiEnabled: true, displays: [primary], saved: { scale: 1, petPosition: { x: 700, y: 800 } } });
   harness.createWindow();
   const before = await harness.invoke('window:get-layout');
   const switched = await harness.invoke('pet:set-form', 'chibi');
@@ -281,7 +281,7 @@ test('switching and dragging the smaller form updates panel placement and safely
 test('a saved small form restores on the monitor containing most of its actual body', async (t) => {
   const lower = { workArea: { x: 0, y: 960, width: 1536, height: 960 } };
   const harness = await mainHarness(t, {
-    displays: [primary, lower], saved: { petForm: 'chibi', scale: 1, petPosition: { x: 1200, y: 1200 } },
+    chibiEnabled: true, displays: [primary, lower], saved: { petForm: 'chibi', scale: 1, petPosition: { x: 1200, y: 1200 } },
   });
   harness.createWindow();
   const layout = await harness.invoke('window:get-layout');

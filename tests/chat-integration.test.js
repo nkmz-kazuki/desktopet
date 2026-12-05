@@ -40,7 +40,7 @@ async function scenario(t, { responses, search = () => jsonResponse(searchResult
   const harness = await mainHarness(t, { saved, fetchImpl: async (url, options) => {
     const endpoint = String(url);
     const body = options?.body ? JSON.parse(options.body) : undefined;
-    calls.push({ url: endpoint, method: options?.method, body, credentials: options?.credentials, redirect: options?.redirect });
+    calls.push({ url: endpoint, method: options?.method, body, signal: options?.signal, credentials: options?.credentials, redirect: options?.redirect });
     if (endpoint === 'https://api.deepseek.com/responses') {
       const next = responses[responseIndex++];
       assert.notEqual(next, undefined, 'the model loop must not make an unplanned extra request');
@@ -369,7 +369,6 @@ test('incomplete responses and invalid tool calls stop safely and never become a
     ['extra arguments', toolResponse(searchCall('extra-argument', { arguments: JSON.stringify({ query: '科学', url: 'file:///private' }) })), 0],
     ['oversized Unicode query', toolResponse(searchCall('long-query', { arguments: JSON.stringify({ query: '鲸'.repeat(129) }) })), 0],
     ['duplicate call id', toolResponse(searchCall('same-id'), searchCall('same-id')), 1],
-    ['too many calls', toolResponse(...[1, 2, 3, 4].map((index) => searchCall(`over-limit-${index}`))), 0],
   ];
   for (const [name, response, expectedSearches] of cases) {
     await t.test(name, async (subtest) => {
@@ -408,17 +407,25 @@ test('an unfinished function-call item is not executed even when the envelope sa
   assert.equal(harness.modelCalls().length, 1);
 });
 
-test('a model that keeps requesting searches stops after three searches and four model rounds', async (t) => {
-  const harness = await scenario(t, { responses: [
-    ...[1, 2, 3, 4].map((index) => toolResponse(searchCall(`round-${index}`))),
-    finalAnswer('下一问的正常回答。'),
-  ] });
-  const result = await harness.invoke('chat:send', '搜索最新的海洋科学发现。');
-  assert.match(result.error, /检索步骤过多/);
-  assert.equal(result.text, undefined);
-  assert.equal(harness.searchCalls().length, 3);
-  assert.equal(harness.modelCalls().length, 4);
-  assert.ok(harness.modelCalls().every((call) => call.body.tool_choice === 'auto'));
-  await harness.invoke('chat:send', '讲个故事。');
-  assert.deepEqual(harness.modelCalls()[4].body.input, [{ role: 'user', content: '讲个故事。' }]);
+test('extended searches finish without a fixed search count or whole-answer timeout', async (t) => {
+  const calls = Array.from({ length: 6 }, (_, index) => searchCall(`round-${index}`));
+  for (const grouped of [false, true]) {
+    await t.test(grouped ? 'several searches in one response' : 'several model rounds', async (subtest) => {
+      const tools = grouped ? [toolResponse(...calls)] : calls.map(call => toolResponse(call));
+      const harness = await scenario(subtest, { responses: [
+        ...tools, finalAnswer('完成全部资料核实。'), finalAnswer('下一问的正常回答。'),
+      ] });
+      const result = await harness.invoke('chat:send', '搜索最新的海洋科学发现。');
+      assert.equal(result.error, undefined);
+      assert.ok(result.text.startsWith('完成全部资料核实。'));
+      assert.ok(result.text.includes(SOURCE_URL));
+      assert.equal(harness.searchCalls().length, 6);
+      assert.equal(harness.modelCalls().length, tools.length + 1);
+      assert.ok(harness.modelCalls().every(call => call.signal === undefined));
+      assert.ok((await harness.archive()).includes('完成全部资料核实。'));
+      await harness.invoke('chat:send', '讲个故事。');
+      const followUp = harness.modelCalls().at(-1).body.input;
+      assert.ok(followUp.some(item => item.role === 'assistant' && item.content.startsWith('完成全部资料核实。')));
+    });
+  }
 });

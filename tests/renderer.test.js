@@ -338,6 +338,51 @@ test('quiet hours and disabled companionship suppress recurring greetings', asyn
   assert.equal(disabled.bubbleChanges.length, 1);
 });
 
+test('thinking time keeps counting past three minutes and while the panel is closed', async () => {
+  const response = deferred();
+  const harness = await rendererHarness({ sendChat: () => response.promise });
+  await harness.send('请仔细分析这个问题。');
+  const elapsed = harness.get('thinkingElapsed');
+  assert.equal(elapsed.textContent, '已思考 00:00');
+  await harness.advance(61000);
+  assert.equal(elapsed.textContent, '已思考 01:01');
+  await harness.get('closeChatBtn').dispatch('click');
+  await harness.advance(120000);
+  await harness.openChat();
+  assert.equal(elapsed.textContent, '已思考 03:01');
+  assert.equal(harness.get('sendBtn').disabled, true);
+  await harness.advance(3420000);
+  assert.equal(elapsed.textContent, '已思考 01:00:01');
+  response.resolve({ kind: 'model', text: '分析已完成。' });
+  await harness.flush();
+  assert.equal(harness.get('typingMessage').removed, true);
+  assert.equal(harness.pendingTimers.some(timer => timer.interval === 1000), false);
+  assert.equal(harness.get('sendBtn').disabled, false);
+});
+
+test('thinking clock is released after errors and restarts from zero for a retry', async () => {
+  const first = deferred();
+  const second = deferred();
+  const responses = [first, second];
+  const harness = await rendererHarness({ sendChat: () => responses.shift().promise });
+  await harness.send('请分析这个问题。');
+  await harness.advance(2000);
+  first.reject(new Error('网络连接中断。'));
+  await harness.flush();
+  assert.equal(harness.pendingTimers.some(timer => timer.interval === 1000), false);
+  await harness.send('请再分析一次。');
+  assert.equal(harness.get('thinkingElapsed').textContent, '已思考 00:00');
+  await harness.advance(1000);
+  assert.equal(harness.get('thinkingElapsed').textContent, '已思考 00:01');
+  await harness.get('clearChatBtn').dispatch('click');
+  await harness.advance(1000);
+  assert.equal(harness.pendingTimers.some(timer => timer.interval === 1000), true);
+  assert.deepEqual(harness.calls.clearChat, []);
+  second.resolve({ kind: 'model', text: '完成。' });
+  await harness.flush();
+  assert.equal(harness.pendingTimers.some(timer => timer.interval === 1000), false);
+});
+
 test('a busy model request retains the happy pose beyond click timeout and suppresses greeting interruptions', async () => {
   const response = deferred();
   const harness = await rendererHarness({ sendChat: () => response.promise });

@@ -21,45 +21,55 @@
     let activeIndex = 0;
     let isOpen = false;
 
-    options.forEach((option, index) => {
-      let parent = listbox;
-      let nativeParent = select;
-      if (option.group) {
-        if (!groups.has(option.group)) {
-          const group = document.createElement('div');
-          group.className = 'select-group';
-          group.setAttribute('role', 'group');
-          const heading = document.createElement('div');
-          heading.id = `${select.id}Group${groups.size}`;
-          heading.className = 'select-group-title';
-          heading.textContent = option.group;
-          group.setAttribute('aria-labelledby', heading.id);
-          group.appendChild(heading);
-          listbox.appendChild(group);
-          const nativeGroup = document.createElement('optgroup');
-          nativeGroup.label = option.group;
-          select.appendChild(nativeGroup);
-          groups.set(option.group, { group, nativeGroup });
+    function setOptions(nextOptions) {
+      close();
+      options = nextOptions;
+      select.replaceChildren();
+      listbox.replaceChildren();
+      optionNodes.length = 0;
+      groups.clear();
+      activeIndex = 0;
+      options.forEach((option, index) => {
+        let parent = listbox;
+        let nativeParent = select;
+        if (option.group) {
+          if (!groups.has(option.group)) {
+            const group = document.createElement('div');
+            group.className = 'select-group';
+            group.setAttribute('role', 'group');
+            const heading = document.createElement('div');
+            heading.id = `${select.id}Group${groups.size}`;
+            heading.className = 'select-group-title';
+            heading.textContent = option.group;
+            group.setAttribute('aria-labelledby', heading.id);
+            group.appendChild(heading);
+            listbox.appendChild(group);
+            const nativeGroup = document.createElement('optgroup');
+            nativeGroup.label = option.group;
+            select.appendChild(nativeGroup);
+            groups.set(option.group, { group, nativeGroup });
+          }
+          ({ group: parent, nativeGroup: nativeParent } = groups.get(option.group));
         }
-        ({ group: parent, nativeGroup: nativeParent } = groups.get(option.group));
-      }
-      const nativeOption = document.createElement('option');
-      nativeOption.value = option.id;
-      nativeOption.textContent = option.label;
-      nativeParent.appendChild(nativeOption);
-      const node = document.createElement('div');
-      node.id = `${select.id}Option${index}`;
-      node.className = 'select-option';
-      node.dataset.value = option.id;
-      node.setAttribute('role', 'option');
-      node.setAttribute('aria-selected', 'false');
-      node.textContent = option.label;
-      node.addEventListener('pointerdown', (event) => event.preventDefault());
-      node.addEventListener('pointermove', () => activate(index));
-      node.addEventListener('click', () => choose(index));
-      parent.appendChild(node);
-      optionNodes.push(node);
-    });
+        const nativeOption = document.createElement('option');
+        nativeOption.value = option.id;
+        nativeOption.textContent = option.label;
+        nativeParent.appendChild(nativeOption);
+        const node = document.createElement('div');
+        node.id = `${select.id}Option${index}`;
+        node.className = 'select-option';
+        node.dataset.value = option.id;
+        node.setAttribute('role', 'option');
+        node.setAttribute('aria-selected', 'false');
+        node.textContent = option.label;
+        node.addEventListener('pointerdown', (event) => event.preventDefault());
+        node.addEventListener('pointermove', () => activate(index));
+        node.addEventListener('click', () => choose(index));
+        parent.appendChild(node);
+        optionNodes.push(node);
+      });
+      sync();
+    }
 
     function sync() {
       let selectedIndex = options.findIndex((option) => option.id === select.value);
@@ -169,8 +179,8 @@
     scrollBoundary.addEventListener('scroll', () => close());
     window.addEventListener('blur', () => close());
     window.addEventListener('resize', () => close());
-    const control = { sync, open, close };
-    sync();
+    const control = { sync, open, close, setOptions };
+    setOptions(options);
     return control;
   }
 

@@ -11,6 +11,7 @@ settings/
 keys/
 secrets/
 deepseek-key.bin
+gemini-key.bin
 *.pem
 *.p12
 *.pfx

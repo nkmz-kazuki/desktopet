@@ -8,7 +8,7 @@ const storeModule = require('../src/conversation-store');
 const { LEGACY_COMPATIBILITY } = require('../src/legacy-migration');
 
 async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0, selectedDirectory, isPackaged = false, platform = process.platform,
-  apiKey = 'local-test-only',
+  apiKey = 'local-test-only', encryptionAvailable = false, chibiEnabled = false, voiceInputImpl,
   displays = [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
   windowBounds = { x: 900, y: 200, width: 780, height: 720 },
   cursorPoint = { x: 1000, y: 600 },
@@ -62,6 +62,9 @@ async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0
   let availableDisplays = displays;
   let loginUpdates = 0;
   const loginCalls = [];
+  const externalUrls = [];
+  const clipboardWrites = [];
+  const voiceInputHandles = [];
   const testWindow = {
     setAlwaysOnTop(enabled, level) {
       windowCalls.push(['setAlwaysOnTop', enabled, level]);
@@ -92,7 +95,8 @@ async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0
       windowEvents.emit('restore');
     },
     setIgnoreMouseEvents(...args) { windowCalls.push(['setIgnoreMouseEvents', ...args]); },
-    webContents: { send: (channel, payload) => rendererMessages.push({ channel, payload }) },
+    webContents: { send: (channel, payload) => rendererMessages.push({ channel, payload }), focus() { windowCalls.push(['webContents.focus']); } },
+    getNativeWindowHandle: () => Buffer.from('0100000000000000', 'hex'),
     getBounds: () => ({ ...bounds }),
     getPosition: () => [bounds.x, bounds.y],
     setPosition: (x, y) => { bounds = { ...bounds, x, y }; positionChanges.push({ x, y }); },
@@ -103,6 +107,7 @@ async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0
     },
   };
   const electron = {
+    clipboard: { writeText: text => clipboardWrites.push(text) },
     net: { fetch: (...args) => {
       if (!fetchImpl) return Promise.reject(new Error('Unexpected network request in isolated test.'));
       return fetchImpl(...args);
@@ -137,7 +142,16 @@ async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0
       handle: (channel, handler) => handlers.set(channel, handler),
       on: (channel, handler) => eventHandlers.set(channel, handler),
     },
-    safeStorage: { isEncryptionAvailable: () => false },
+    safeStorage: {
+      isEncryptionAvailable: () => encryptionAvailable,
+      encryptString: value => Buffer.from(`encrypted-fixture:${value}`),
+      decryptString: value => {
+        const encrypted = value.toString();
+        if (!encrypted.startsWith('encrypted-fixture:')) throw new Error('Invalid encryption fixture');
+        return encrypted.slice('encrypted-fixture:'.length);
+      },
+    },
+    shell: { openExternal: async url => { externalUrls.push(url); }, openPath: async () => '' },
     screen: {
       on: (...args) => screenEvents.on(...args),
       getPrimaryDisplay: () => availableDisplays[0],
@@ -150,9 +164,22 @@ async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0
       }),
     },
   };
+  let modelConfig = require('../src/model-config');
+  if (chibiEnabled) {
+    const module = { exports: {} };
+    const source = (await fs.readFile(path.join(__dirname, '..', 'src', 'model-config.js'), 'utf8'))
+      .replace('const CHIBI_ENABLED = false;', 'const CHIBI_ENABLED = true;');
+    vm.runInNewContext(source, { module });
+    modelConfig = module.exports;
+  }
   context = vm.createContext({
     require: (name) => name === 'electron' ? electron : name === './conversation-store'
       ? { ...storeModule, createConversationStore: store ? () => store : storeModule.createConversationStore }
+      : name === './model-config' ? modelConfig
+      : name === './windows-voice-input' ? { startWindowsVoiceInput: async handle => {
+        voiceInputHandles.push(handle);
+        return voiceInputImpl?.(handle);
+      } }
       : require(name.startsWith('./') ? path.join(__dirname, '..', 'src', name) : name),
     __dirname: path.join(__dirname, '..', 'src'),
     process: { ...process, platform, env: { ...process.env, DESKTOPET_SCREENSHOT_PATH: '' } },
@@ -171,6 +198,9 @@ async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0
     windowCalls,
     rendererMessages,
     loginCalls,
+    externalUrls,
+    clipboardWrites,
+    voiceInputHandles,
     get windowState() { return { ...windowState }; },
     get windowOptions() { return windowOptions; },
     get quitCalls() { return quitCalls; },
@@ -188,7 +218,7 @@ async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0
     },
     startApp: async () => {
       for (const callback of readyCallbacks.splice(0)) await callback();
-      await vm.runInContext('conversationStore.initialize()', context);
+      await vm.runInContext('conversationStore?.initialize()', context);
     },
     get windowBounds() { return { ...bounds }; },
     restoreLayout: () => context.restoreDesktopLayout(),

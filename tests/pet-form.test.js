@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { mainHarness } = require('./main-harness');
 const { rendererHarness, deferred } = require('./renderer-harness');
+const { resolveDesktopLayout } = require('../src/desktop-layout');
 
 async function loadImages(harness) {
   for (const id of ['petImage', 'petHappyImage', 'petChibiImage', 'petChibiHappyImage']) {
@@ -20,12 +21,52 @@ async function doubleClick(harness) {
   await harness.flush();
 }
 
+test('disabled small form restores original geometry for both providers without deleting their saved selection', async (t) => {
+  const workArea = { x: 0, y: 0, width: 1920, height: 1080 };
+  const harness = await mainHarness(t, { saved: {
+    petForm: 'chibi', scale: 1, petPosition: { x: 1400, y: 900 },
+    providerProfiles: { gemini: { petForm: 'chibi', scale: 1 } },
+  } });
+  harness.createWindow();
+  for (const providerId of ['deepseek', 'gemini', 'deepseek']) {
+    const selected = await harness.invoke('provider:set-active', providerId);
+    assert.equal(selected.petForm, 'original');
+    const layout = await harness.invoke('window:get-layout');
+    assert.deepEqual(layout, resolveDesktopLayout({ workArea, scale: 1, petForm: 'original', petAnchor: layout.petAnchor }));
+    const settingsPath = path.join(harness.appPaths.userData, 'settings.json');
+    const before = await fs.readFile(settingsPath, 'utf8');
+    const after = await harness.invoke('pet:set-form', 'chibi');
+    assert.equal(after.petForm, 'original');
+    assert.deepEqual(after.petLayout, layout);
+    assert.equal(await fs.readFile(settingsPath, 'utf8'), before);
+    assert.equal(JSON.parse(before).providerProfiles[providerId].petForm, 'chibi');
+  }
+});
+
+test('disabled native double click keeps original artwork and chat state for either saved provider', async () => {
+  for (const providerId of ['deepseek', 'gemini']) {
+    const harness = await rendererHarness({ settings: { providerId, petForm: 'chibi', configured: true } });
+    assert.equal(harness.get('petVisual').dataset.petForm, 'original');
+    await doubleClick(harness);
+    await harness.advance(1000);
+    assert.equal(harness.get('chatPanel').classList.contains('open'), false);
+    await harness.openChat();
+    await doubleClick(harness);
+    await harness.advance(1000);
+    assert.equal(harness.get('chatPanel').classList.contains('open'), true);
+    assert.equal(harness.get('petVisual').dataset.petForm, 'original');
+    assert.equal(harness.saved.petForm, 'chibi');
+    assert.deepEqual(harness.calls.setPetForm, []);
+    assert.deepEqual(harness.calls.saveSettings, []);
+  }
+});
+
 test('old and invalid preferences default to original while the selected chibi form survives reload', async (t) => {
   for (const petForm of [undefined, 'unknown', null]) {
     const harness = await mainHarness(t, { saved: { petForm } });
     assert.equal((await harness.invoke('settings:get')).petForm, 'original');
   }
-  const harness = await mainHarness(t, { saved: { petName: '小鲸', modelId: 'deepseek-v4-pro', chatOpacity: 67 } });
+  const harness = await mainHarness(t, { chibiEnabled: true, saved: { petName: '小鲸', modelId: 'deepseek-v4-pro', chatOpacity: 67 } });
   const before = await harness.invoke('settings:get');
   const after = await harness.invoke('pet:set-form', 'chibi');
   assert.equal(after.petForm, 'chibi');
@@ -33,7 +74,7 @@ test('old and invalid preferences default to original while the selected chibi f
   assert.equal(harness.loginUpdates, 0);
   assert.deepEqual(harness.boundsChanges, []);
   const saved = JSON.parse(await fs.readFile(path.join(harness.appPaths.userData, 'settings.json'), 'utf8'));
-  const reloaded = await mainHarness(t, { saved });
+  const reloaded = await mainHarness(t, { saved, chibiEnabled: true });
   assert.equal((await reloaded.invoke('settings:get')).petForm, 'chibi');
   assert.throws(() => harness.invoke('pet:set-form', '../other'), /无法切换/);
   assert.equal((await harness.invoke('settings:get')).petForm, 'chibi');
@@ -43,7 +84,7 @@ test('old and invalid preferences default to original while the selected chibi f
 
 test('switching form leaves the ongoing model conversation intact', async (t) => {
   const requests = [];
-  const harness = await mainHarness(t, { fetchImpl: async (_url, options) => {
+  const harness = await mainHarness(t, { chibiEnabled: true, fetchImpl: async (_url, options) => {
     requests.push(JSON.parse(options.body));
     return new Response(JSON.stringify({
       status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '记住啦。' }] }],
@@ -77,7 +118,7 @@ test('a single click shows the smile immediately for 800ms and toggles chat only
 });
 
 test('double click changes the pair in both directions without opening or hiding chat or re-saving other preferences', async () => {
-  const harness = await rendererHarness({ settings: { petName: '小鲸', modelId: 'deepseek-v4-pro', petOpacity: 73 } });
+  const harness = await rendererHarness({ chibiEnabled: true, settings: { petName: '小鲸', modelId: 'deepseek-v4-pro', petOpacity: 73 } });
   await loadImages(harness);
   await doubleClick(harness);
   assert.equal(harness.get('petVisual').dataset.petForm, 'chibi');
@@ -99,7 +140,7 @@ test('double click changes the pair in both directions without opening or hiding
 test('chibi uses only its own unshifted alpha images, keeping the rest of the transparent desktop clickable', async () => {
   const drawn = [];
   const transforms = [];
-  const harness = await rendererHarness({ canvasContext: {
+  const harness = await rendererHarness({ chibiEnabled: true, canvasContext: {
     drawImage: (image) => drawn.push(image.id), save() {}, restore() {},
     setTransform: (...values) => transforms.push(values),
     getImageData: (x, y) => ({ data: [0, 0, 0, x > 450 && x < 550 && y > 700 && y < 800 ? 255 : 0] }),
@@ -117,7 +158,7 @@ test('chibi uses only its own unshifted alpha images, keeping the rest of the tr
 
 test('switching during an answer keeps the happy pose beyond the click timer and releases it after the answer', async () => {
   const response = deferred();
-  const harness = await rendererHarness({ sendChat: () => response.promise });
+  const harness = await rendererHarness({ chibiEnabled: true, sendChat: () => response.promise });
   await loadImages(harness);
   await harness.send('请讲一个故事。');
   await doubleClick(harness);
@@ -134,7 +175,7 @@ test('switching during an answer keeps the happy pose beyond the click timer and
 
 test('failed form loading or saving retains the current form and reports a retryable error', async () => {
   for (const formError of [undefined, '暂时无法保存人物形象。']) {
-    const harness = await rendererHarness({ formError });
+    const harness = await rendererHarness({ formError, chibiEnabled: true });
     if (formError) await loadImages(harness);
     await doubleClick(harness);
     assert.equal(harness.get('petVisual').dataset.petForm, 'original');
