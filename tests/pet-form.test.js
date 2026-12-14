@@ -98,8 +98,63 @@ test('switching form leaves the ongoing model conversation intact', async (t) =>
   assert.ok(JSON.stringify(requests[1].input).includes('记住啦。'));
 });
 
-test('a single click shows the smile immediately for 800ms and toggles chat only after double-click discrimination', async () => {
+test('both original characters open and close chat immediately while retaining the 800ms smile', async () => {
+  for (const providerId of ['deepseek', 'gemini']) {
+    const harness = await rendererHarness({ settings: { providerId, configured: true } });
+    await harness.clickPet();
+    assert.equal(harness.get('chatPanel').classList.contains('open'), true);
+    assert.equal(harness.activeElement, harness.get('chatInput'));
+    assert.equal(harness.get('petVisual').classList.contains('happy'), true);
+    await harness.advance(799);
+    assert.equal(harness.get('petVisual').classList.contains('happy'), true);
+    await harness.advance(1);
+    assert.equal(harness.get('petVisual').classList.contains('happy'), false);
+    await harness.clickPet();
+    assert.equal(harness.get('chatPanel').classList.contains('open'), false);
+    assert.equal(harness.activeElement, null);
+    await harness.advance(1000);
+    assert.equal(harness.get('chatPanel').classList.contains('open'), false);
+    assert.equal(harness.activeElement, null);
+    assert.deepEqual(harness.calls.setPetForm, []);
+  }
+});
+
+test('rapid clicks preserve the final immediate state without delayed toggles or stale input focus', async () => {
   const harness = await rendererHarness();
+  for (const expectedOpen of [true, false, true]) {
+    await harness.clickPet();
+    assert.equal(harness.get('chatPanel').classList.contains('open'), expectedOpen);
+    assert.equal(harness.activeElement, expectedOpen ? harness.get('chatInput') : null);
+  }
+  await harness.advance(1000);
+  assert.equal(harness.get('chatPanel').classList.contains('open'), true);
+  assert.equal(harness.activeElement, harness.get('chatInput'));
+  await harness.clickPet();
+  assert.equal(harness.get('chatPanel').classList.contains('open'), false);
+  assert.equal(harness.activeElement, null);
+  await harness.advance(1000);
+  assert.equal(harness.get('chatPanel').classList.contains('open'), false);
+  assert.equal(harness.activeElement, null);
+  assert.deepEqual(harness.calls.setPetForm, []);
+});
+
+test('original-character dragging and cancelled pointers never toggle chat', async () => {
+  for (const action of ['drag', 'cancel']) {
+    const harness = await rendererHarness();
+    const pet = harness.get('petVisual');
+    const event = { button: 0, pointerId: 1, screenX: 100, screenY: 100, clientX: 100, clientY: 100 };
+    await pet.dispatch('pointerdown', event);
+    if (action === 'drag') await pet.dispatch('pointermove', { ...event, screenX: 125 });
+    await pet.dispatch(action === 'cancel' ? 'pointercancel' : 'pointerup', { ...event, screenX: action === 'drag' ? 125 : 100 });
+    assert.equal(harness.get('chatPanel').classList.contains('open'), false);
+    await harness.advance(1000);
+    assert.equal(harness.get('chatPanel').classList.contains('open'), false);
+    assert.deepEqual(harness.calls.setPetForm, []);
+  }
+});
+
+test('the retained small-form feature still discriminates single and double clicks before toggling chat', async () => {
+  const harness = await rendererHarness({ chibiEnabled: true });
   await harness.clickPet();
   assert.equal(harness.get('petVisual').classList.contains('happy'), true);
   assert.equal(harness.get('chatPanel').classList.contains('open'), false);
@@ -186,7 +241,7 @@ test('failed form loading or saving retains the current form and reports a retry
 
 test('dragging, pointer cancellation and the context menu cancel a pending chat click', async () => {
   for (const action of ['drag', 'cancel', 'contextmenu']) {
-    const harness = await rendererHarness();
+    const harness = await rendererHarness({ chibiEnabled: true });
     await harness.clickPet();
     const pet = harness.get('petVisual');
     const event = { button: 0, pointerId: 1, screenX: 100, screenY: 100, clientX: 100, clientY: 100 };

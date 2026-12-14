@@ -22,7 +22,7 @@ const { requestGemini } = require('./gemini-client');
 const { formatNetworkError } = require('./network-errors');
 const { startWindowsVoiceInput } = require('./windows-voice-input');
 const { isTimeQuestion, isWeatherQuestion, requiresWebSearch } = require('./chat-intent');
-const { applyWindowLayer } = require('./window-layer');
+const { applyWindowLayer, applyTransparentWindowRegion } = require('./window-layer');
 const { DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, normalizeModelId, normalizeReasoningEffort, normalizeProviderId, getDefaultModel, CHIBI_ENABLED, getVisiblePetForm } = require('./model-config');
 const { resolveDesktopLayout, anchorFromLegacyPosition, petFormScale } = require('./desktop-layout');
 const { readDiagnosticEnvironment, migrateBuiltInName, migrateLegacyProfile, migrateLegacyLoginItem } = require('./legacy-migration');
@@ -227,6 +227,7 @@ function applyDesktopLayout(layout) {
   const bounds = mainWindow.getBounds();
   if (['x', 'y', 'width', 'height'].some((key) => bounds[key] !== layout.windowBounds[key])) {
     mainWindow.setBounds(layout.windowBounds, false);
+    applyTransparentWindowRegion(mainWindow);
   }
   sendToRenderer('desktop-layout', layout);
 }
@@ -246,6 +247,7 @@ function refreshDesktopLayout() {
     persistSettings();
   }
   applyDesktopLayout(layout);
+  applyTransparentWindowRegion(mainWindow);
   refreshWindowLayer();
 }
 
@@ -300,6 +302,7 @@ function createWindow() {
     },
   });
 
+  applyTransparentWindowRegion(mainWindow);
   refreshWindowLayer();
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   mainWindow.on('show', restoreVisibleWindowLayer);

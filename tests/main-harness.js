@@ -95,6 +95,7 @@ async function mainHarness(t, { store, fetchImpl, saved, legacy, legacyIndex = 0
       windowEvents.emit('restore');
     },
     setIgnoreMouseEvents(...args) { windowCalls.push(['setIgnoreMouseEvents', ...args]); },
+    setShape(rectangles) { windowCalls.push(['setShape', rectangles]); },
     webContents: { send: (channel, payload) => rendererMessages.push({ channel, payload }), focus() { windowCalls.push(['webContents.focus']); } },
     getNativeWindowHandle: () => Buffer.from('0100000000000000', 'hex'),
     getBounds: () => ({ ...bounds }),

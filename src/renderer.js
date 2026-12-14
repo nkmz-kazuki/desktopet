@@ -558,7 +558,7 @@ function openChat() {
   els.settingsPanel.classList.remove('open');
   els.chatPanel.classList.add('open');
   setMouseIgnore(false);
-  setTimeout(() => els.chatInput.focus(), 220);
+  els.chatInput.focus();
 }
 
 function toggleChat() {
@@ -847,6 +847,10 @@ function endDrag(event) {
     sparkle(event.clientX, event.clientY);
     showHappyPose(800);
     clearPetClick();
+    if (!modelConfig.CHIBI_ENABLED) {
+      toggleChat();
+      return;
+    }
     petClickTimer = setTimeout(() => {
       petClickTimer = null;
       toggleChat();

@@ -337,6 +337,10 @@ button:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
   overflow: hidden;
 }
 
+.side-panel {
+  transition: opacity 180ms ease-out, transform 180ms ease-out, visibility 0s 180ms;
+}
+
 .side-panel.open,
 .settings-panel.open {
   opacity: 1;
